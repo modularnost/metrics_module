@@ -172,11 +172,12 @@ func run(ctx context.Context) error {
 	}
 	defer db.Close()
 
+	var history serviceHistory
 	samplingCtx, cancel := context.WithCancel(ctx)
 	samplingDone := make(chan struct{})
 	go func() {
 		defer close(samplingDone)
-		sampler(samplingCtx, db)
+		sampler(samplingCtx, db, &history)
 	}()
 	defer func() {
 		cancel()
@@ -193,7 +194,7 @@ func run(ctx context.Context) error {
 		io.WriteString(w, "ok")
 	})
 	mux.HandleFunc("/service", func(w http.ResponseWriter, r *http.Request) {
-		servicePage(w, db, r)
+		history.servicePage(w, db, r)
 	})
 	mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
 		overviewPage(w, db, r)
@@ -263,9 +264,9 @@ func verifiedCredentials(candidate [2]string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-func sampler(ctx context.Context, db *sql.DB) {
+func sampler(ctx context.Context, db *sql.DB, history *serviceHistory) {
 	for ctx.Err() == nil {
-		if err := sample(ctx, db); err != nil && ctx.Err() == nil {
+		if err := sample(ctx, db, history); err != nil && ctx.Err() == nil {
 			log.Print(err)
 		}
 		select {
@@ -276,7 +277,7 @@ func sampler(ctx context.Context, db *sql.DB) {
 	}
 }
 
-func sample(ctx context.Context, db *sql.DB) error {
+func sample(ctx context.Context, db *sql.DB, history *serviceHistory) error {
 	stats, watched, err := fetchStats(ctx)
 	if err != nil {
 		return fmt.Errorf("sample skipped: %w", err)
@@ -284,6 +285,7 @@ func sample(ctx context.Context, db *sql.DB) error {
 	if err := save(ctx, db, time.Now(), stats); err != nil {
 		return fmt.Errorf("sample not stored: %w", err)
 	}
+	history.clear()
 	for _, page := range notificationPages(watched) {
 		if err := changed(ctx, page); err != nil && ctx.Err() == nil {
 			log.Printf("telling the panel about %s: %v", page, err)
@@ -667,16 +669,18 @@ func serviceDoc(db *sql.DB, name string, tab bool, rangeLabel string, now time.T
 	return document{UI: 1, Blocks: append(blocks, charts...)}, nil
 }
 
-func servicePage(w http.ResponseWriter, db *sql.DB, r *http.Request) {
+func (h *serviceHistory) servicePage(w http.ResponseWriter, db *sql.DB, r *http.Request) {
 	name, tab := serviceOf(r)
 	if name == "" {
 		write(w, document{UI: 1, Blocks: []block{{"type": "banner", "tone": "warning", "text": "Open a service from the list to see its history."}}})
 		return
 	}
-	doc, err := serviceDoc(db, name, tab, r.URL.Query().Get("range"), time.Now())
+	label, _ := rangeOf(r.URL.Query().Get("range"))
+	body, err := h.get(r.Context(), db, historyKey{service: name, rangeLabel: label, tab: tab}, time.Now())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	write(w, doc)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }

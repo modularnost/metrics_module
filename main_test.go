@@ -200,7 +200,7 @@ func TestSamplerCancelsInFlightRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sampler(ctx, nil)
+		sampler(ctx, nil, new(serviceHistory))
 	}()
 	select {
 	case <-started:
@@ -292,7 +292,7 @@ func TestServicePageAsksWhichServiceWhenNoneIsGiven(t *testing.T) {
 	db, _ := seeded(t)
 	page := func(query string) document {
 		rec := httptest.NewRecorder()
-		servicePage(rec, db, httptest.NewRequest("GET", "/service?"+query, nil))
+		new(serviceHistory).servicePage(rec, db, httptest.NewRequest("GET", "/service?"+query, nil))
 		if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" {
 			t.Fatalf("%s: %d %s", query, rec.Code, rec.Body)
 		}
