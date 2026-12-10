@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -109,22 +110,51 @@ CREATE TABLE IF NOT EXISTS samples (
 CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);`
 
 func openDB(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if err := migrateSamples(db); err != nil {
+		db.Close()
 		return nil, err
 	}
-	for _, column := range []string{
-		"net_rx INTEGER NOT NULL DEFAULT 0", "net_tx INTEGER NOT NULL DEFAULT 0",
-		"block_read INTEGER NOT NULL DEFAULT 0", "block_write INTEGER NOT NULL DEFAULT 0",
-	} {
-		if _, err := db.Exec("ALTER TABLE samples ADD COLUMN " + column); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
-			return nil, err
+	return db, nil
+}
+
+func migrateSamples(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	rows, err := tx.Query("SELECT name FROM pragma_table_info('samples')")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	existing := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, name := range []string{"net_rx", "net_tx", "block_read", "block_write"} {
+		if existing[name] {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE samples ADD COLUMN " + name + " INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
 		}
 	}
-	return db, nil
+	return tx.Commit()
 }
 
 func main() {
@@ -247,14 +277,14 @@ func sampler(ctx context.Context, db *sql.DB) {
 }
 
 func sample(ctx context.Context, db *sql.DB) error {
-	stats, err := fetchStats(ctx)
+	stats, watched, err := fetchStats(ctx)
 	if err != nil {
 		return fmt.Errorf("sample skipped: %w", err)
 	}
 	if err := save(ctx, db, time.Now(), stats); err != nil {
 		return fmt.Errorf("sample not stored: %w", err)
 	}
-	for _, page := range []string{"/", "/service"} {
+	for _, page := range notificationPages(watched) {
 		if err := changed(ctx, page); err != nil && ctx.Err() == nil {
 			log.Printf("telling the panel about %s: %v", page, err)
 		}
@@ -264,38 +294,50 @@ func sample(ctx context.Context, db *sql.DB) error {
 
 const maxStatsResponse = 16 << 20
 
-func fetchStats(ctx context.Context) ([]stat, error) {
+func notificationPages(hint string) []string {
+	if hint == "none" {
+		return nil
+	}
+	pages := []string{"/", "/service"}
+	values, err := url.ParseQuery(hint)
+	if err != nil || len(values["path"]) == 0 {
+		return pages
+	}
+	return slices.DeleteFunc(pages, func(p string) bool { return !slices.Contains(values["path"], p) })
+}
+
+func fetchStats(ctx context.Context) ([]stat, string, error) {
 	c := creds.Load()
 	if c == nil {
-		return nil, fmt.Errorf("no token yet: the core has not fetched /manifest")
+		return nil, "", fmt.Errorf("no token yet: the core has not fetched /manifest")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, core+"/internal/stats", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, core+"/internal/stats?page_interest=1", nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("X-Panel-Module", c[0])
 	req.Header.Set("X-Panel-Token", c[1])
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return nil, "", fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatsResponse+1))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(body) > maxStatsResponse {
-		return nil, fmt.Errorf("stats response exceeds %d bytes", maxStatsResponse)
+		return nil, "", fmt.Errorf("stats response exceeds %d bytes", maxStatsResponse)
 	}
 	var stats []stat
 	if err := json.Unmarshal(body, &stats); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return stats, nil
+	return stats, resp.Header.Get("X-Panel-Watched-Pages"), nil
 }
 
 // save folds the per-replica rows into one row per service and drops whatever
@@ -339,7 +381,9 @@ func save(ctx context.Context, db *sql.DB, now time.Time, stats []stat) error {
 		return err
 	}
 	defer tx.Rollback()
-	ins, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+	ins, err := tx.PrepareContext(ctx, `INSERT OR REPLACE INTO samples
+		(ts, service, stack, cpu, mem, mem_limit, net_rx, net_tx, block_read, block_write, replicas)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -395,67 +439,41 @@ func latest(db *sql.DB, now time.Time) ([]row, error) {
 	return out, rs.Err()
 }
 
-// series buckets a service's history so a chart never draws more points than a
-// screen can show, whatever the range.
-func series(db *sql.DB, service string, from, to time.Time, buckets int) (cpu, mem []point, err error) {
+func series(db *sql.DB, service string, from, to time.Time, buckets int) (cpu, mem []point, rates [4][]point, err error) {
 	width := (to.Unix() - from.Unix()) / int64(buckets)
 	if width < 1 {
 		width = 1
 	}
 	rs, err := db.Query(`
-		SELECT (ts/?)*? AS b, AVG(cpu), AVG(mem)
+		SELECT (ts/?)*? AS b, AVG(cpu), AVG(mem),
+		       AVG(net_rx), AVG(net_tx), AVG(block_read), AVG(block_write)
 		FROM samples WHERE service = ? AND ts >= ? AND ts <= ?
 		GROUP BY b ORDER BY b`, width, width, service, from.Unix(), to.Unix())
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, rates, err
 	}
 	defer rs.Close()
+	var previousTime int64
+	var previous [4]float64
 	for rs.Next() {
 		var t int64
 		var c, m float64
-		if err := rs.Scan(&t, &c, &m); err != nil {
-			return nil, nil, err
+		var counters [4]float64
+		if err := rs.Scan(&t, &c, &m, &counters[0], &counters[1], &counters[2], &counters[3]); err != nil {
+			return nil, nil, [4][]point{}, err
 		}
 		cpu = append(cpu, point{t, c})
 		mem = append(mem, point{t, m})
-	}
-	return cpu, mem, rs.Err()
-}
-
-// counterSeries turns cumulative Docker counters into bytes per second. A
-// restarted container resets its counter; that interval is shown as zero.
-func counterSeries(db *sql.DB, service, column string, from, to time.Time, buckets int) ([]point, error) {
-	if column != "net_rx" && column != "net_tx" && column != "block_read" && column != "block_write" {
-		return nil, fmt.Errorf("unknown counter %q", column)
-	}
-	width := (to.Unix() - from.Unix()) / int64(buckets)
-	if width < 1 {
-		width = 1
-	}
-	rs, err := db.Query(`SELECT (ts/?)*? AS b, AVG(`+column+`)
-		FROM samples WHERE service = ? AND ts >= ? AND ts <= ?
-		GROUP BY b ORDER BY b`, width, width, service, from.Unix(), to.Unix())
-	if err != nil {
-		return nil, err
-	}
-	defer rs.Close()
-	var out []point
-	var prev point
-	for rs.Next() {
-		var current point
-		if err := rs.Scan(&current.T, &current.V); err != nil {
-			return nil, err
-		}
-		if prev.T != 0 && current.T > prev.T {
-			v := (current.V - prev.V) / float64(current.T-prev.T)
-			if v < 0 {
-				v = 0
+		if previousTime != 0 && t > previousTime {
+			for i, current := range counters {
+				// A restarted container resets its counter.
+				rate := max(0, (current-previous[i])/float64(t-previousTime))
+				rates[i] = append(rates[i], point{t, rate})
 			}
-			out = append(out, point{current.T, v})
 		}
-		prev = current
+		previousTime, previous = t, counters
 	}
-	return out, rs.Err()
+	return cpu, mem, rates, rs.Err()
 }
 
 func since(sec int64) string {
@@ -624,7 +642,7 @@ func serviceDoc(db *sql.DB, name string, tab bool, rangeLabel string, now time.T
 	from := now.Add(-d)
 	const buckets = 180
 
-	cpu, mem, err := series(db, name, from, now, buckets)
+	cpu, mem, rates, err := series(db, name, from, now, buckets)
 	if err != nil {
 		return document{}, err
 	}
@@ -633,14 +651,8 @@ func serviceDoc(db *sql.DB, name string, tab bool, rangeLabel string, now time.T
 			"empty": "No samples in this range.", "series": []block{{"name": title, "points": points(pts)}}}
 	}
 	charts := []block{chart("CPU, % of one core", "percent", cpu), chart("Memory", "bytes", mem)}
-	for _, c := range []struct{ title, column string }{
-		{"Network receive", "net_rx"}, {"Network transmit", "net_tx"}, {"Block read", "block_read"}, {"Block write", "block_write"},
-	} {
-		pts, err := counterSeries(db, name, c.column, from, now, buckets)
-		if err != nil {
-			return document{}, err
-		}
-		charts = append(charts, chart(c.title, "bytes/s", pts))
+	for i, title := range [...]string{"Network receive", "Network transmit", "Block read", "Block write"} {
+		charts = append(charts, chart(title, "bytes/s", rates[i]))
 	}
 
 	options := make([]block, len(ranges))
