@@ -83,7 +83,7 @@ func TestSeriesUsesEachCounterAndClampsResets(t *testing.T) {
 		{Service: "api", NetRX: 100, NetTX: 100, BlockRead: 250, BlockWrite: 10},
 		{Service: "api", NetRX: 110, NetTX: 120, BlockRead: 25, BlockWrite: 50},
 	} {
-		if err := save(db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
+		if err := save(t.Context(), db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -120,7 +120,7 @@ func TestOpenDBUpgradesLegacySamples(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if err := save(db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
+		if err := save(t.Context(), db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
 			t.Fatal(err)
 		}
 		for _, target := range []struct {
