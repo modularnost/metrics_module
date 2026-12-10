@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -22,17 +24,17 @@ func TestSaveAndSeries(t *testing.T) {
 		{Node: "n2", Service: "db", Stack: "shop", CPU: 1, Mem: 10},
 		{Node: "n3", Err: "unreachable"},
 	}
-	if err := save(db, now, stats); err != nil {
+	if err := save(t.Context(), db, now, stats); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(db, now.Add(-2*time.Hour), stats); err != nil {
+	if err := save(t.Context(), db, now.Add(-2*time.Hour), stats); err != nil {
 		t.Fatal(err)
 	}
 	// Older than the retention window: must not survive the next write.
-	if err := save(db, now.Add(-retention-time.Hour), stats); err != nil {
+	if err := save(t.Context(), db, now.Add(-retention-time.Hour), stats); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(db, now.Add(time.Second), stats); err != nil {
+	if err := save(t.Context(), db, now.Add(time.Second), stats); err != nil {
 		t.Fatal(err)
 	}
 
@@ -81,7 +83,7 @@ func TestSeriesUsesEachCounterAndClampsResets(t *testing.T) {
 		{Service: "api", NetRX: 100, NetTX: 100, BlockRead: 250, BlockWrite: 10},
 		{Service: "api", NetRX: 110, NetTX: 120, BlockRead: 25, BlockWrite: 50},
 	} {
-		if err := save(db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
+		if err := save(t.Context(), db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -118,7 +120,7 @@ func TestOpenDBUpgradesLegacySamples(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if err := save(db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
+		if err := save(t.Context(), db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
 			t.Fatal(err)
 		}
 		for _, target := range []struct {
@@ -169,11 +171,48 @@ func seeded(t *testing.T) (*sql.DB, time.Time) {
 	for i := range 3 {
 		s := []stat{{Node: "n1", Service: "api", Stack: "shop", Slot: 1, CPU: float64(i), Mem: 100, MemLimit: 1000, NetRX: uint64(100 * i)},
 			{Node: "n2", Service: "api", Stack: "shop", Slot: 2, CPU: 1, Mem: 50, MemLimit: 1000}}
-		if err := save(db, now.Add(-time.Duration(2-i)*time.Minute), s); err != nil {
+		if err := save(t.Context(), db, now.Add(-time.Duration(2-i)*time.Minute), s); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return db, now
+}
+
+func TestSamplerCancelsInFlightRequest(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	coreServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer coreServer.Close()
+	defer close(release)
+	oldCore, oldCreds := core, creds.Swap(&[2]string{"metrics", "test-token"})
+	core = coreServer.URL
+	t.Cleanup(func() {
+		core = oldCore
+		creds.Store(oldCreds)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sampler(ctx, nil)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stats request never started")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sampler did not stop after cancellation")
+	}
 }
 
 func TestOverviewIsATableOfServicesWithLinksIntoTheModule(t *testing.T) {
