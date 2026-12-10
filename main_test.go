@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -22,17 +24,17 @@ func TestSaveAndSeries(t *testing.T) {
 		{Node: "n2", Service: "db", Stack: "shop", CPU: 1, Mem: 10},
 		{Node: "n3", Err: "unreachable"},
 	}
-	if err := save(db, now, stats); err != nil {
+	if err := save(t.Context(), db, now, stats); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(db, now.Add(-2*time.Hour), stats); err != nil {
+	if err := save(t.Context(), db, now.Add(-2*time.Hour), stats); err != nil {
 		t.Fatal(err)
 	}
 	// Older than the retention window: must not survive the next write.
-	if err := save(db, now.Add(-retention-time.Hour), stats); err != nil {
+	if err := save(t.Context(), db, now.Add(-retention-time.Hour), stats); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(db, now.Add(time.Second), stats); err != nil {
+	if err := save(t.Context(), db, now.Add(time.Second), stats); err != nil {
 		t.Fatal(err)
 	}
 
@@ -54,7 +56,7 @@ func TestSaveAndSeries(t *testing.T) {
 		t.Fatalf("network counters not summed: %d, %v", netRX, err)
 	}
 
-	cpu, mem, err := series(db, "api", now.Add(-3*time.Hour), now.Add(time.Minute), 180)
+	cpu, mem, rates, err := series(db, "api", now.Add(-3*time.Hour), now.Add(time.Minute), 180)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,12 +66,74 @@ func TestSaveAndSeries(t *testing.T) {
 	if cpu[1].V != 15 || mem[1].V != 150 {
 		t.Errorf("bucket values wrong: %v %v", cpu[1], mem[1])
 	}
-	net, err := counterSeries(db, "api", "net_rx", now.Add(-3*time.Hour), now.Add(time.Minute), 180)
-	if err != nil || len(net) != 1 || net[0].V != 0 {
-		t.Errorf("counter series should handle equal samples: %v, %v", net, err)
+	for _, rate := range rates {
+		if len(rate) != 1 || rate[0].V != 0 || rate[0].T != cpu[1].T {
+			t.Errorf("counter series should handle equal samples: %v", rate)
+		}
 	}
-	if _, err := counterSeries(db, "api", "not-a-column", now, now, 1); err == nil {
-		t.Error("unknown counter column accepted")
+}
+
+func TestSeriesUsesEachCounterAndClampsResets(t *testing.T) {
+	db, err := openDB(t.TempDir() + "/m.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, s := range []stat{
+		{Service: "api", NetRX: 100, NetTX: 100, BlockRead: 250, BlockWrite: 10},
+		{Service: "api", NetRX: 110, NetTX: 120, BlockRead: 25, BlockWrite: 50},
+	} {
+		if err := save(t.Context(), db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, rates, err := series(db, "api", time.Unix(100, 0), time.Unix(110, 0), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range [...]float64{1, 2, 0, 4} {
+		if got := rates[i]; len(got) != 1 || got[0] != (point{110, want}) {
+			t.Errorf("counter %d: got %v, want %v bytes/s at 110", i, got, want)
+		}
+	}
+}
+
+func TestOpenDBUpgradesLegacySamples(t *testing.T) {
+	path := t.TempDir() + "/legacy.db"
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`CREATE TABLE samples (
+		ts INTEGER NOT NULL, service TEXT NOT NULL, stack TEXT NOT NULL DEFAULT '',
+		cpu REAL NOT NULL, mem INTEGER NOT NULL, mem_limit INTEGER NOT NULL,
+		replicas INTEGER NOT NULL, PRIMARY KEY (service, ts)
+	) WITHOUT ROWID;
+	INSERT INTO samples VALUES (100, 'api', '', 1, 2, 3, 4);`)
+	legacy.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		db, err := openDB(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := save(t.Context(), db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []struct {
+			ts   int
+			want [5]int
+		}{{100, [5]int{0, 0, 0, 0, 4}}, {101, [5]int{17, 23, 31, 47, 1}}} {
+			var got [5]int
+			err := db.QueryRow(`SELECT net_rx, net_tx, block_read, block_write, replicas FROM samples WHERE ts = ?`, target.ts).
+				Scan(&got[0], &got[1], &got[2], &got[3], &got[4])
+			if err != nil || got != target.want {
+				t.Fatalf("sample %d: got %v, err %v, want %v", target.ts, got, err, target.want)
+			}
+		}
 	}
 }
 
@@ -107,11 +171,48 @@ func seeded(t *testing.T) (*sql.DB, time.Time) {
 	for i := range 3 {
 		s := []stat{{Node: "n1", Service: "api", Stack: "shop", Slot: 1, CPU: float64(i), Mem: 100, MemLimit: 1000, NetRX: uint64(100 * i)},
 			{Node: "n2", Service: "api", Stack: "shop", Slot: 2, CPU: 1, Mem: 50, MemLimit: 1000}}
-		if err := save(db, now.Add(-time.Duration(2-i)*time.Minute), s); err != nil {
+		if err := save(t.Context(), db, now.Add(-time.Duration(2-i)*time.Minute), s); err != nil {
 			t.Fatal(err)
 		}
 	}
 	return db, now
+}
+
+func TestSamplerCancelsInFlightRequest(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	coreServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer coreServer.Close()
+	defer close(release)
+	oldCore, oldCreds := core, creds.Swap(&[2]string{"metrics", "test-token"})
+	core = coreServer.URL
+	t.Cleanup(func() {
+		core = oldCore
+		creds.Store(oldCreds)
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sampler(ctx, nil, new(serviceHistory))
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stats request never started")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sampler did not stop after cancellation")
+	}
 }
 
 func TestOverviewIsATableOfServicesWithLinksIntoTheModule(t *testing.T) {

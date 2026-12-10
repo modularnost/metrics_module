@@ -19,7 +19,7 @@ func TestServiceHistoryReusesAndInvalidatesDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := save(db, now.Add(-time.Minute), []stat{{Service: "api", CPU: 15}}); err != nil {
+	if err := save(t.Context(), db, now.Add(-time.Minute), []stat{{Service: "api", CPU: 15}}); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := history.get(t.Context(), db, key, now)
