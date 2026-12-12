@@ -68,7 +68,7 @@ func dur(v string, def time.Duration) time.Duration {
 const manifest = `{
   "contract": 3,
   "name": "metrics",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "contributions": [
     {"slot": "nav", "title": "Metrics", "path": "/", "role": "viewer"},
     {"slot": "service.tab", "title": "Metrics", "path": "/service", "role": "viewer"}
