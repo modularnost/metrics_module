@@ -51,7 +51,9 @@ database, its sidecars, and its parent directory before upgrading.
 
 The core sends the token with every `/manifest` fetch. The module checks a new
 token with the core before using it. This also refreshes the token when the
-core restarts with a new `PANEL_MODULE_SECRET`.
+core restarts with a new `PANEL_MODULE_SECRET`. Both history pages require the
+verified module name and token sent by the panel. Set `PANEL_CORE_URL` to the
+direct address of the core. Requests with credentials never follow redirects.
 
 ## What it keeps
 
@@ -62,6 +64,11 @@ One row per service per tick: CPU, memory and cumulative traffic/I/O summed
 across replicas, memory limit per replica, replica count. Traffic and I/O
 graphs calculate bytes/s from adjacent samples. At 30s that is ~2900 rows per
 service per day. Charts bucket the range into <=180 points in SQL.
+
+On databases upgraded from before the traffic and I/O counters were added,
+earlier versions could store replica counts and counters in the wrong columns.
+New samples use explicit column names. Existing rows expire under the configured
+retention period. Treat those historical counts and rates as unreliable until then.
 
 No per-replica or per-node history, no alerting, no downsampling into hourly
 rows — add that when a retention window longer than a week is wanted.

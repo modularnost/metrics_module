@@ -10,6 +10,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,6 @@ import (
 	"os/signal"
 	"slices"
 	"sort"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -37,12 +37,15 @@ var (
 	interval   = dur(os.Getenv("SAMPLE_INTERVAL"), 30*time.Second)
 	retention  = dur(os.Getenv("RETENTION"), 7*24*time.Hour)
 
-	// [module, token]. Learned from the core's own requests, the manifest fetch
-	// included, so sampling starts within a discovery TTL of either side booting
-	// and survives the core changing its secret.
+	// [module, token], verified on discovery and renewed after secret rotation.
 	creds               atomic.Pointer[[2]string]
-	checkingCredentials atomic.Bool
+	checkingCredentials atomic.Pointer[credentialCheck]
 )
+
+type credentialCheck struct {
+	candidate [2]string
+	done      chan struct{}
+}
 
 func or(v, def string) string {
 	if v != "" {
@@ -114,6 +117,7 @@ func openDB(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(4)
 	if err := migrateSamples(db); err != nil {
 		db.Close()
 		return nil, err
@@ -184,31 +188,16 @@ func run(ctx context.Context) error {
 		<-samplingDone
 	}()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/manifest", func(w http.ResponseWriter, r *http.Request) {
-		remember(r)
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, manifest)
-	})
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "ok")
-	})
-	mux.HandleFunc("/service", func(w http.ResponseWriter, r *http.Request) {
-		history.servicePage(w, db, r)
-	})
-	mux.HandleFunc("/{$}", func(w http.ResponseWriter, r *http.Request) {
-		overviewPage(w, db, r)
-	})
-
 	addr := or(os.Getenv("ADDR"), ":8080")
-	log.Printf("metrics-module on %s, core %s, db %s, every %s, keeping %s", addr, core, dbPath, interval, retention)
+	log.Printf("metrics-module on %s, db %s, every %s, keeping %s", addr, dbPath, interval, retention)
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           handler(db, &history),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    32 << 10,
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.ListenAndServe() }()
@@ -228,20 +217,78 @@ func run(ctx context.Context) error {
 	}
 }
 
+func handler(db *sql.DB, history *serviceHistory) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /manifest", func(w http.ResponseWriter, r *http.Request) {
+		remember(r)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, manifest)
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	})
+	page := func(show func(http.ResponseWriter, *sql.DB, *http.Request)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if !authorized(r) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			show(w, db, r)
+		}
+	}
+	mux.HandleFunc("GET /service", page(history.servicePage))
+	mux.HandleFunc("GET /{$}", page(overviewPage))
+	return mux
+}
+
+func matches(r *http.Request, pair [2]string) bool {
+	return r.Header.Get("X-Panel-Module") == pair[0] &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Panel-Token")), []byte(pair[1])) == 1
+}
+
+func authorized(r *http.Request) bool {
+	// A page may arrive immediately after discovery, before verification finishes.
+	if check := checkingCredentials.Load(); check != nil && matches(r, check.candidate) {
+		select {
+		case <-check.done:
+		case <-r.Context().Done():
+			return false
+		}
+	}
+	current := creds.Load()
+	return current != nil && matches(r, *current)
+}
+
 func remember(r *http.Request) {
 	candidate := [2]string{r.Header.Get("X-Panel-Module"), r.Header.Get("X-Panel-Token")}
 	current := creds.Load()
 	if candidate[0] != moduleName || candidate[1] == "" ||
-		(current != nil && *current == candidate) || !checkingCredentials.CompareAndSwap(false, true) {
+		(current != nil && matches(r, *current)) {
+		return
+	}
+	check := &credentialCheck{candidate: candidate, done: make(chan struct{})}
+	if !checkingCredentials.CompareAndSwap(nil, check) {
 		return
 	}
 	// Discovery must finish before the core can authorize our callback.
 	go func() {
-		defer checkingCredentials.Store(false)
+		defer close(check.done)
+		defer checkingCredentials.Store(nil)
 		if verifiedCredentials(candidate) {
 			creds.Store(&candidate)
 		}
 	}()
+}
+
+func coreRequest(req *http.Request, pair [2]string, timeout time.Duration) (*http.Response, error) {
+	req.Header.Set("X-Panel-Module", pair[0])
+	req.Header.Set("X-Panel-Token", pair[1])
+	client := &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return client.Do(req)
 }
 
 func verifiedCredentials(candidate [2]string) bool {
@@ -249,14 +296,8 @@ func verifiedCredentials(candidate [2]string) bool {
 	if err != nil {
 		return false
 	}
-	req.Header.Set("X-Panel-Module", candidate[0])
-	req.Header.Set("X-Panel-Token", candidate[1])
-	client := &http.Client{
-		// Discovery can be waiting for other modules to respond.
-		Timeout:       15 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(req)
+	// Discovery can be waiting for other modules to respond.
+	resp, err := coreRequest(req, candidate, 15*time.Second)
 	if err != nil {
 		return false
 	}
@@ -302,13 +343,18 @@ func notificationPages(hint string) []string {
 	}
 	pages := []string{"/", "/service"}
 	values, err := url.ParseQuery(hint)
-	if err != nil || len(values["path"]) == 0 {
+	if err != nil || len(values) != 1 || len(values["path"]) == 0 {
 		return pages
+	}
+	for _, path := range values["path"] {
+		if !slices.Contains(pages, path) {
+			return pages
+		}
 	}
 	return slices.DeleteFunc(pages, func(p string) bool { return !slices.Contains(values["path"], p) })
 }
 
-func fetchStats(ctx context.Context) ([]stat, string, error) {
+func fetchStats(ctx context.Context) (samples, string, error) {
 	c := creds.Load()
 	if c == nil {
 		return nil, "", fmt.Errorf("no token yet: the core has not fetched /manifest")
@@ -317,67 +363,91 @@ func fetchStats(ctx context.Context) ([]stat, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("X-Panel-Module", c[0])
-	req.Header.Set("X-Panel-Token", c[1])
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := coreRequest(req, *c, 30*time.Second)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, "", fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(body)))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			creds.CompareAndSwap(c, nil)
+		}
+		return nil, "", fmt.Errorf("stats: HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatsResponse+1))
-	if err != nil {
-		return nil, "", err
+	stats, err := readStats(resp.Body)
+	var hint string
+	if hints := resp.Header.Values("X-Panel-Watched-Pages"); len(hints) == 1 {
+		hint = hints[0]
 	}
-	if len(body) > maxStatsResponse {
-		return nil, "", fmt.Errorf("stats response exceeds %d bytes", maxStatsResponse)
-	}
-	var stats []stat
-	if err := json.Unmarshal(body, &stats); err != nil {
-		return nil, "", err
-	}
-	return stats, resp.Header.Get("X-Panel-Watched-Pages"), nil
+	return stats, hint, err
 }
 
-// save folds the per-replica rows into one row per service and drops whatever
-// fell out of the retention window.
-func save(ctx context.Context, db *sql.DB, now time.Time, stats []stat) error {
-	type agg struct {
-		stack                 string
-		cpu                   float64
-		mem, limit            uint64
-		netRX, netTX          uint64
-		blockRead, blockWrite uint64
-		count                 uint64
+func readStats(body io.Reader) (samples, error) {
+	reader := &io.LimitedReader{R: body, N: maxStatsResponse + 1}
+	dec := json.NewDecoder(reader)
+	first, err := dec.Token()
+	if err != nil {
+		return nil, err
 	}
-	byService := map[string]*agg{}
-	for _, s := range stats {
-		if s.Err != "" || s.Service == "" {
-			continue // an unreachable node is not idle; storing it as zero would lie
+	out := make(samples)
+	switch first {
+	case json.Delim('['):
+		for dec.More() {
+			var s stat
+			if err := dec.Decode(&s); err != nil {
+				return nil, err
+			}
+			out.add(s)
 		}
-		a := byService[s.Service]
-		if a == nil {
-			a = &agg{stack: s.Stack}
-			byService[s.Service] = a
+		if _, err := dec.Token(); err != nil {
+			return nil, err
 		}
-		a.cpu += s.CPU
-		a.mem += s.Mem
-		a.netRX += s.NetRX
-		a.netTX += s.NetTX
-		a.blockRead += s.BlockRead
-		a.blockWrite += s.BlockWrite
-		// The limit is per replica вЂ” summing it would claim a service with two
-		// unlimited replicas on one node may use that node's memory twice.
-		// ponytail: max, so replicas on unequal nodes read as the largest one.
-		if s.MemLimit > a.limit {
-			a.limit = s.MemLimit
-		}
-		a.count++
+	case nil: // An empty cluster can return null.
+	default:
+		return nil, fmt.Errorf("expected a stats array")
 	}
+	_, err = dec.Token()
+	if reader.N == 0 {
+		return nil, fmt.Errorf("stats response exceeds %d bytes", maxStatsResponse)
+	}
+	if err != io.EOF {
+		return nil, fmt.Errorf("trailing data after stats")
+	}
+	return out, nil
+}
 
+type aggregate struct {
+	stack                 string
+	cpu                   float64
+	mem, limit            uint64
+	netRX, netTX          uint64
+	blockRead, blockWrite uint64
+	count                 uint64
+}
+
+type samples map[string]*aggregate
+
+func (byService samples) add(s stat) {
+	if s.Err != "" || s.Service == "" {
+		return // an unreachable node is not idle
+	}
+	a := byService[s.Service]
+	if a == nil {
+		a = &aggregate{stack: s.Stack}
+		byService[s.Service] = a
+	}
+	a.cpu += s.CPU
+	a.mem += s.Mem
+	a.netRX += s.NetRX
+	a.netTX += s.NetTX
+	a.blockRead += s.BlockRead
+	a.blockWrite += s.BlockWrite
+	// The memory limit is per replica. On unequal nodes show the largest one.
+	a.limit = max(a.limit, s.MemLimit)
+	a.count++
+}
+
+func save(ctx context.Context, db *sql.DB, now time.Time, byService samples) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -401,11 +471,6 @@ func save(ctx context.Context, db *sql.DB, now time.Time, stats []stat) error {
 	return tx.Commit()
 }
 
-type point struct {
-	T int64
-	V float64
-}
-
 type row struct {
 	Service  string
 	Stack    string
@@ -417,12 +482,19 @@ type row struct {
 }
 
 // latest returns the last stored sample of every service, hungriest first.
-func latest(db *sql.DB, now time.Time) ([]row, error) {
-	rs, err := db.Query(`
-		SELECT s.service, s.stack, s.cpu, s.mem, s.mem_limit, s.replicas, s.ts
-		FROM samples s
-		JOIN (SELECT service, MAX(ts) ts FROM samples GROUP BY service) m
-		  ON m.service = s.service AND m.ts = s.ts`)
+func latest(ctx context.Context, db *sql.DB, now time.Time) ([]row, error) {
+	// Seek to each service and its last row via the (service, ts) primary key.
+	// GROUP BY service would scan the entire retention window on every refresh.
+	rs, err := db.QueryContext(ctx, `
+		WITH RECURSIVE names(name) AS (
+			SELECT MIN(service) FROM samples
+			UNION ALL
+			SELECT (SELECT MIN(service) FROM samples WHERE service > name)
+			FROM names WHERE name IS NOT NULL
+		)
+		SELECT service, stack, cpu, mem, mem_limit, replicas, ts
+		FROM names CROSS JOIN samples
+		WHERE service = name AND ts = (SELECT MAX(ts) FROM samples WHERE service = name)`)
 	if err != nil {
 		return nil, err
 	}
@@ -441,41 +513,46 @@ func latest(db *sql.DB, now time.Time) ([]row, error) {
 	return out, rs.Err()
 }
 
-func series(db *sql.DB, service string, from, to time.Time, buckets int) (cpu, mem []point, rates [4][]point, err error) {
-	width := (to.Unix() - from.Unix()) / int64(buckets)
-	if width < 1 {
-		width = 1
-	}
-	rs, err := db.Query(`
-		SELECT (ts/?)*? AS b, AVG(cpu), AVG(mem),
+type history struct {
+	cpu, mem [][2]float64
+	rates    [4][][2]float64
+}
+
+// Aggregate all six charts in one snapshot. Include the right endpoint in the
+// last bucket so a full range never produces an extra point.
+func series(ctx context.Context, db *sql.DB, service string, from, to time.Time) (history, error) {
+	const buckets = 180
+	width := max(1, (to.Unix()-from.Unix()+buckets-1)/buckets)
+	rs, err := db.QueryContext(ctx, `
+		SELECT ROUND(AVG(ts)), AVG(cpu), AVG(mem),
 		       AVG(net_rx), AVG(net_tx), AVG(block_read), AVG(block_write)
-		FROM samples WHERE service = ? AND ts >= ? AND ts <= ?
-		GROUP BY b ORDER BY b`, width, width, service, from.Unix(), to.Unix())
+		FROM samples WHERE service = ?4 AND ts BETWEEN ?1 AND ?5
+		GROUP BY MIN((ts-?1)/?2, ?3) ORDER BY 1`, from.Unix(), width, buckets-1, service, to.Unix())
 	if err != nil {
-		return nil, nil, rates, err
+		return history{}, err
 	}
 	defer rs.Close()
-	var previousTime int64
-	var previous [4]float64
+	var h history
+	var last float64
+	var prev [4]float64
 	for rs.Next() {
-		var t int64
-		var c, m float64
+		var ts, cpu, mem float64
 		var counters [4]float64
-		if err := rs.Scan(&t, &c, &m, &counters[0], &counters[1], &counters[2], &counters[3]); err != nil {
-			return nil, nil, [4][]point{}, err
+		if err := rs.Scan(&ts, &cpu, &mem, &counters[0], &counters[1], &counters[2], &counters[3]); err != nil {
+			return history{}, err
 		}
-		cpu = append(cpu, point{t, c})
-		mem = append(mem, point{t, m})
-		if previousTime != 0 && t > previousTime {
-			for i, current := range counters {
-				// A restarted container resets its counter.
-				rate := max(0, (current-previous[i])/float64(t-previousTime))
-				rates[i] = append(rates[i], point{t, rate})
+		if len(h.cpu) != 0 {
+			for i, value := range counters {
+				// A container restart can reset a cumulative Docker counter.
+				rate := max(0, value-prev[i]) / (ts - last)
+				h.rates[i] = append(h.rates[i], [2]float64{ts, rate})
 			}
 		}
-		previousTime, previous = t, counters
+		h.cpu = append(h.cpu, [2]float64{ts, cpu})
+		h.mem = append(h.mem, [2]float64{ts, mem})
+		last, prev = ts, counters
 	}
-	return cpu, mem, rates, rs.Err()
+	return h, rs.Err()
 }
 
 func since(sec int64) string {
@@ -549,16 +626,14 @@ func changed(ctx context.Context, page string) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Panel-Module", c[0])
-	req.Header.Set("X-Panel-Token", c[1])
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	resp, err := coreRequest(req, *c, 10*time.Second)
 	if err != nil {
 		return err
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("%s", resp.Status)
+		return fmt.Errorf("notify: HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -606,10 +681,11 @@ func overviewDoc(rows []row, warn string) document {
 	)}
 }
 
-func overviewPage(w http.ResponseWriter, db *sql.DB, _ *http.Request) {
-	rows, err := latest(db, time.Now())
+func overviewPage(w http.ResponseWriter, db *sql.DB, r *http.Request) {
+	rows, err := latest(r.Context(), db, time.Now())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("read overview: %v", err)
+		http.Error(w, "metrics unavailable", http.StatusInternalServerError)
 		return
 	}
 	warn := ""
@@ -628,33 +704,26 @@ func serviceOf(r *http.Request) (name string, tab bool) {
 	return r.URL.Query().Get("name"), false
 }
 
-func points(in []point) [][2]float64 {
-	out := make([][2]float64, len(in))
-	for i, p := range in {
-		out[i] = [2]float64{float64(p.T), p.V}
-	}
-	return out
-}
-
 // serviceDoc is one service's history: a range to pick, and a chart per number.
 // They share one time axis, so a hover compares every metric at once. A tab
 // does not repeat the service's name or link out of it, the panel already does.
-func serviceDoc(db *sql.DB, name string, tab bool, rangeLabel string, now time.Time) (document, error) {
+func serviceDoc(ctx context.Context, db *sql.DB, name string, tab bool, rangeLabel string, now time.Time) (document, error) {
 	label, d := rangeOf(rangeLabel)
 	from := now.Add(-d)
-	const buckets = 180
-
-	cpu, mem, rates, err := series(db, name, from, now, buckets)
+	h, err := series(ctx, db, name, from, now)
 	if err != nil {
 		return document{}, err
 	}
-	chart := func(title, unit string, pts []point) block {
+	chart := func(title, unit string, pts [][2]float64) block {
+		if pts == nil {
+			pts = [][2]float64{}
+		}
 		return block{"type": "chart", "title": title, "unit": unit, "sync": "time", "from": from.Unix(), "to": now.Unix(),
-			"empty": "No samples in this range.", "series": []block{{"name": title, "points": points(pts)}}}
+			"empty": "No samples in this range.", "series": []block{{"name": title, "points": pts}}}
 	}
-	charts := []block{chart("CPU, % of one core", "percent", cpu), chart("Memory", "bytes", mem)}
-	for i, title := range [...]string{"Network receive", "Network transmit", "Block read", "Block write"} {
-		charts = append(charts, chart(title, "bytes/s", rates[i]))
+	charts := []block{chart("CPU, % of one core", "percent", h.cpu), chart("Memory", "bytes", h.mem)}
+	for i, title := range []string{"Network receive", "Network transmit", "Block read", "Block write"} {
+		charts = append(charts, chart(title, "bytes/s", h.rates[i]))
 	}
 
 	options := make([]block, len(ranges))
@@ -678,7 +747,8 @@ func (h *serviceHistory) servicePage(w http.ResponseWriter, db *sql.DB, r *http.
 	label, _ := rangeOf(r.URL.Query().Get("range"))
 	body, err := h.get(r.Context(), db, historyKey{service: name, rangeLabel: label, tab: tab}, time.Now())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Printf("read history: %v", err)
+		http.Error(w, "metrics unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

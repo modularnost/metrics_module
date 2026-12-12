@@ -2,6 +2,8 @@ module metrics-module
 
 go 1.26
 
+toolchain go1.26.12
+
 require modernc.org/sqlite v1.57.0
 
 require (
