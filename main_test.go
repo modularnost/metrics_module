@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+func saveStats(ctx context.Context, db *sql.DB, now time.Time, stats []stat) error {
+	out := make(samples)
+	for _, s := range stats {
+		out.add(s)
+	}
+	return save(ctx, db, now, out)
+}
+
 func TestSaveAndSeries(t *testing.T) {
 	db, err := openDB(t.TempDir() + "/m.db")
 	if err != nil {
@@ -24,21 +32,21 @@ func TestSaveAndSeries(t *testing.T) {
 		{Node: "n2", Service: "db", Stack: "shop", CPU: 1, Mem: 10},
 		{Node: "n3", Err: "unreachable"},
 	}
-	if err := save(t.Context(), db, now, stats); err != nil {
+	if err := saveStats(t.Context(), db, now, stats); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(t.Context(), db, now.Add(-2*time.Hour), stats); err != nil {
+	if err := saveStats(t.Context(), db, now.Add(-2*time.Hour), stats); err != nil {
 		t.Fatal(err)
 	}
 	// Older than the retention window: must not survive the next write.
-	if err := save(t.Context(), db, now.Add(-retention-time.Hour), stats); err != nil {
+	if err := saveStats(t.Context(), db, now.Add(-retention-time.Hour), stats); err != nil {
 		t.Fatal(err)
 	}
-	if err := save(t.Context(), db, now.Add(time.Second), stats); err != nil {
+	if err := saveStats(t.Context(), db, now.Add(time.Second), stats); err != nil {
 		t.Fatal(err)
 	}
 
-	rows, err := latest(db, now)
+	rows, err := latest(t.Context(), db, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,18 +64,19 @@ func TestSaveAndSeries(t *testing.T) {
 		t.Fatalf("network counters not summed: %d, %v", netRX, err)
 	}
 
-	cpu, mem, rates, err := series(db, "api", now.Add(-3*time.Hour), now.Add(time.Minute), 180)
+	h, err := series(t.Context(), db, "api", now.Add(-3*time.Hour), now.Add(time.Minute))
+	cpu, mem, rates := h.cpu, h.mem, h.rates
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(cpu) != 2 || len(mem) != 2 {
 		t.Fatalf("want 2 buckets in range, retained row excluded: cpu=%v mem=%v", cpu, mem)
 	}
-	if cpu[1].V != 15 || mem[1].V != 150 {
+	if cpu[1][1] != 15 || mem[1][1] != 150 {
 		t.Errorf("bucket values wrong: %v %v", cpu[1], mem[1])
 	}
 	for _, rate := range rates {
-		if len(rate) != 1 || rate[0].V != 0 || rate[0].T != cpu[1].T {
+		if len(rate) != 1 || rate[0][1] != 0 || rate[0][0] != cpu[1][0] {
 			t.Errorf("counter series should handle equal samples: %v", rate)
 		}
 	}
@@ -83,16 +92,17 @@ func TestSeriesUsesEachCounterAndClampsResets(t *testing.T) {
 		{Service: "api", NetRX: 100, NetTX: 100, BlockRead: 250, BlockWrite: 10},
 		{Service: "api", NetRX: 110, NetTX: 120, BlockRead: 25, BlockWrite: 50},
 	} {
-		if err := save(t.Context(), db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
+		if err := saveStats(t.Context(), db, time.Unix(100+int64(i)*10, 0), []stat{s}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, _, rates, err := series(db, "api", time.Unix(100, 0), time.Unix(110, 0), 10)
+	h, err := series(t.Context(), db, "api", time.Unix(100, 0), time.Unix(110, 0))
+	rates := h.rates
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, want := range [...]float64{1, 2, 0, 4} {
-		if got := rates[i]; len(got) != 1 || got[0] != (point{110, want}) {
+		if got := rates[i]; len(got) != 1 || got[0] != ([2]float64{110, want}) {
 			t.Errorf("counter %d: got %v, want %v bytes/s at 110", i, got, want)
 		}
 	}
@@ -120,7 +130,7 @@ func TestOpenDBUpgradesLegacySamples(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Close()
-		if err := save(t.Context(), db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
+		if err := saveStats(t.Context(), db, time.Unix(101, 0), []stat{{Service: "api", NetRX: 17, NetTX: 23, BlockRead: 31, BlockWrite: 47}}); err != nil {
 			t.Fatal(err)
 		}
 		for _, target := range []struct {
@@ -171,7 +181,7 @@ func seeded(t *testing.T) (*sql.DB, time.Time) {
 	for i := range 3 {
 		s := []stat{{Node: "n1", Service: "api", Stack: "shop", Slot: 1, CPU: float64(i), Mem: 100, MemLimit: 1000, NetRX: uint64(100 * i)},
 			{Node: "n2", Service: "api", Stack: "shop", Slot: 2, CPU: 1, Mem: 50, MemLimit: 1000}}
-		if err := save(t.Context(), db, now.Add(-time.Duration(2-i)*time.Minute), s); err != nil {
+		if err := saveStats(t.Context(), db, now.Add(-time.Duration(2-i)*time.Minute), s); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,7 +227,7 @@ func TestSamplerCancelsInFlightRequest(t *testing.T) {
 
 func TestOverviewIsATableOfServicesWithLinksIntoTheModule(t *testing.T) {
 	db, now := seeded(t)
-	rows, err := latest(db, now)
+	rows, err := latest(t.Context(), db, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,11 +255,11 @@ func TestOverviewIsATableOfServicesWithLinksIntoTheModule(t *testing.T) {
 
 func TestServiceDocumentHasAChartPerNumberOnOneAxisAndAPageOfItsOwnWithAWayBack(t *testing.T) {
 	db, now := seeded(t)
-	standalone, err := serviceDoc(db, "api", false, "1h", now)
+	standalone, err := serviceDoc(t.Context(), db, "api", false, "1h", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tab, err := serviceDoc(db, "api", true, "1h", now)
+	tab, err := serviceDoc(t.Context(), db, "api", true, "1h", now)
 	if err != nil {
 		t.Fatal(err)
 	}

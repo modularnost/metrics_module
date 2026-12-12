@@ -56,7 +56,7 @@ func (h *serviceHistory) get(ctx context.Context, db *sql.DB, key historyKey, no
 	h.entries[key] = entry
 	h.mu.Unlock()
 
-	doc, err := serviceDoc(db, key.service, key.tab, key.rangeLabel, now)
+	doc, err := serviceDoc(ctx, db, key.service, key.tab, key.rangeLabel, now)
 	var body []byte
 	if err == nil {
 		body, err = json.Marshal(doc)
