@@ -147,13 +147,13 @@ func TestOpenDBUpgradesLegacySamples(t *testing.T) {
 	}
 }
 
-func TestManifestIsContractThreeWithTwoPages(t *testing.T) {
+func TestManifestIsContractFourWithTwoPages(t *testing.T) {
 	var m struct {
 		Contract      int `json:"contract"`
 		Contributions []struct {
 			Slot, Path, Role string
 		} `json:"contributions"`
-		Permissions []string `json:"permissions"`
+		Permissions struct{ Required []string } `json:"permissions"`
 	}
 	if err := json.Unmarshal([]byte(manifest), &m); err != nil {
 		t.Fatal(err)
@@ -165,7 +165,7 @@ func TestManifestIsContractThreeWithTwoPages(t *testing.T) {
 			t.Errorf("%s: the numbers are what the panel shows a viewer, got role %q", c.Slot, c.Role)
 		}
 	}
-	if m.Contract != 3 || slots["nav"] != "/" || slots["service.tab"] != "/service" || len(m.Permissions) != 1 {
+	if m.Contract != 4 || slots["nav"] != "/" || slots["service.tab"] != "/service" || len(m.Permissions.Required) != 1 || m.Permissions.Required[0] != "stats:read" {
 		t.Fatalf("%+v", m)
 	}
 }
@@ -315,8 +315,8 @@ func TestServicePageAsksWhichServiceWhenNoneIsGiven(t *testing.T) {
 	if d := page(""); d.Blocks[0]["type"] != "banner" {
 		t.Errorf("no service: %+v", d.Blocks)
 	}
-	// The panel's tab says ?service=, our own links ?name=; the range is kept apart.
-	if tab := page("service=api&id=abc&stack=shop&range=24h"); tab.Blocks[0]["value"] != "24h" {
+	// Only tabs include the service ID.
+	if tab := page("name=api&id=abc&stack=shop&range=24h"); tab.UI != 2 || tab.Blocks[0]["value"] != "24h" {
 		t.Errorf("tab: %+v", tab.Blocks[0])
 	}
 	if own := page("name=api"); own.Blocks[0]["type"] != "link" {

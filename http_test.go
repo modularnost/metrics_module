@@ -7,13 +7,15 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFetchStatsRejectsOversizeResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// A complete JSON array at the start must not hide an oversized body.
-		if _, err := io.WriteString(w, "[]"+strings.Repeat(" ", maxStatsResponse)); err != nil {
+		// A complete JSON envelope at the start must not hide an oversized body.
+		if _, err := io.WriteString(w, `{"items":[]}`+strings.Repeat(" ", maxStatsResponse)); err != nil {
 			t.Error(err)
 		}
 	}))
@@ -35,7 +37,7 @@ func TestFetchStatsUsesPageInterestWhenAvailable(t *testing.T) {
 			t.Error("stats request did not ask for page interest")
 		}
 		w.Header().Set("X-Panel-Watched-Pages", "path=%2Fservice")
-		_, _ = io.WriteString(w, "[]")
+		_, _ = io.WriteString(w, `{"items":[]}`)
 	}))
 	t.Cleanup(server.Close)
 	oldCore := core
@@ -91,7 +93,7 @@ func TestSampleNotifiesOnlyWatchedPages(t *testing.T) {
 				if tc.hint != "" {
 					w.Header().Set("X-Panel-Watched-Pages", tc.hint)
 				}
-				io.WriteString(w, `[{"service":"db","cpu":12}]`)
+				io.WriteString(w, `{"items":[{"service":"db","cpu":12}]}`)
 			case "/internal/ui/changed":
 				var event struct{ Path string }
 				if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
@@ -116,17 +118,15 @@ func TestSampleNotifiesOnlyWatchedPages(t *testing.T) {
 	}
 }
 
-func TestReadStatsAggregatesOneCompleteArray(t *testing.T) {
-	stats, err := readStats(strings.NewReader(`[{"service":"api","mem":10},{"service":"api","mem":20},{"err":"offline"}]`))
+func TestReadStatsAggregatesOneCompleteEnvelope(t *testing.T) {
+	stats, err := readStats(strings.NewReader(`{"items":[{"service":"api","mem":10},{"service":"api","mem":20},{"node":"lost","partial":true,"err":"offline"}]}`))
 	if err != nil || len(stats) != 1 || stats["api"].mem != 30 || stats["api"].count != 2 {
 		t.Fatalf("readStats: %v, %v", stats, err)
 	}
-	for _, raw := range []string{"[]", "null"} {
-		if stats, err := readStats(strings.NewReader(raw)); err != nil || len(stats) != 0 {
-			t.Errorf("empty cluster: %v, %v", stats, err)
-		}
+	if stats, err := readStats(strings.NewReader(`{"items":[]}`)); err != nil || len(stats) != 0 {
+		t.Errorf("empty cluster: %v, %v", stats, err)
 	}
-	for _, raw := range []string{"", "{}", "[] []", "null []", "[{}", "[}", `[{"service":"api"},`} {
+	for _, raw := range []string{"", "[]", "null", "{}", `{"items":null}`, `{"items":{}}`, `{"items":[{"service":"api"},`, `{"items":[]} []`, `{"items":[],"items":[]}`} {
 		if stats, err := readStats(strings.NewReader(raw)); err == nil || stats != nil {
 			t.Errorf("accepted partial or invalid data %q", raw)
 		}
@@ -154,5 +154,72 @@ func TestCoreRequestsRejectRedirects(t *testing.T) {
 	}
 	if verifiedCredentials(*creds.Load()) {
 		t.Error("verification accepted redirect")
+	}
+}
+
+func TestSamplingAcrossPermissionChangeAndRestart(t *testing.T) {
+	var granted atomic.Bool
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Panel-Token") != "token" {
+			t.Error("wrong token")
+		}
+		switch r.URL.Path {
+		case "/internal/self":
+			io.WriteString(w, `{"id":"metrics","contract":4,"permissions":{"pending":["stats:read"]}}`)
+		case "/internal/stats":
+			if !granted.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `{"error":{"code":"permission_denied","message":"private details"}}`)
+				return
+			}
+			w.Header().Set("X-Panel-Watched-Pages", "none")
+			io.WriteString(w, `{"items":[{"node":"lost","partial":true,"err":"offline"},{"node":"one","service":"shop","cpu":33}]}`)
+		default:
+			t.Errorf("unexpected notification or request %s", r.URL.Path)
+		}
+	}))
+	defer panel.Close()
+	oldCore, oldCreds := core, creds.Swap(nil)
+	core = panel.URL
+	defer func() { core = oldCore; creds.Store(oldCreds) }()
+	path := t.TempDir() + "/metrics.db"
+	db, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := saveStats(t.Context(), db, time.Now().Add(-time.Minute), []stat{{Service: "shop", CPU: 12}}); err != nil {
+		t.Fatal(err)
+	}
+
+	history := new(serviceHistory)
+	req := httptest.NewRequest("GET", "/manifest", nil)
+	req.Header.Set("X-Panel-Module", moduleName)
+	req.Header.Set("X-Panel-Token", "token")
+	handler(db, history).ServeHTTP(httptest.NewRecorder(), req)
+	if check := checkingCredentials.Load(); check != nil {
+		<-check.done
+	}
+	for _, allow := range []bool{false, true, false, true} {
+		granted.Store(allow)
+		err := sample(t.Context(), db, history)
+		if allow && err != nil {
+			t.Fatal(err)
+		}
+		if !allow && (err == nil || !strings.Contains(err.Error(), "permission_denied") || strings.Contains(err.Error(), "private details")) {
+			t.Fatalf("bad permission error: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	series, err := series(t.Context(), restarted, "shop", time.Now().Add(-time.Hour), time.Now().Add(time.Second))
+	if err != nil || len(series.cpu) < 2 || series.cpu[0][1] != 12 || series.cpu[len(series.cpu)-1][1] != 33 {
+		t.Fatalf("history after restart: %v, %v", series.cpu, err)
 	}
 }
