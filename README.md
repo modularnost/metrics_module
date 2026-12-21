@@ -9,23 +9,38 @@ service's page. Both are pages of blocks (a table, a chart per number, a range
 to pick) that the panel draws in its own look, theme and phone layout; the
 module sends numbers and units, not HTML. Open pages refresh after each sample.
 When the panel reports which pages have viewers, Metrics sends change
-notifications only for those pages. Older panels still receive both
-notifications after each sample.
-
-Needs a panel that reads a `contract` 3 manifest, the one without frames. A panel
-of contract 2 shows the module as failed, and `0.3.0` of the module is the last
-one for it.
+notifications only for those pages. If the page hint is missing or invalid, both pages receive notifications.
+Sampling runs even when no page is open.
 
 ## Install
 
-`ghcr.io/modularnost/metrics-module` — `latest` on a release tag, `edge` on
-main, `sha-<commit>` pinned.
+Use a Contract 4 panel with UI 2 and a matching Metrics image. Set
+`METRICS_IMAGE` to the candidate image pinned by digest and `PANEL_NETWORK`
+to the panel overlay network. For a new installation on a single manager:
 
 ```sh
 docker volume create metrics_data
-
-docker service create --name metrics_module   --network panelnet   --label panel.module=true   --label panel.module.name=metrics   --label panel.module.version=0.4.1   --mount type=volume,source=metrics_data,target=/data   --constraint node.role==manager   --env PANEL_CORE_URL=http://panel:8080   ghcr.io/modularnost/metrics-module:0.4.1
+docker service create --name metrics_module \
+  --network "${PANEL_NETWORK:?Set PANEL_NETWORK}" \
+  --label panel.module=metrics \
+  --mount type=volume,source=metrics_data,target=/data \
+  --constraint node.role==manager \
+  --env PANEL_CORE_URL=http://panel:8080 \
+  "${METRICS_IMAGE:?Set METRICS_IMAGE}"
 ```
+
+For an existing service, back up the database and keep the original volume,
+node placement, `DB_PATH` and retention settings. Upgrade alongside the panel.
+
+```sh
+docker service update --image "$METRICS_IMAGE" \
+  --label-rm panel.module.name --label-rm panel.module.version \
+  --label-add panel.module=metrics metrics_module
+```
+
+Approve `stats:read` under **Modules / Installed**. The first successful sample
+populates the overview without a page visit. A 403 skips the sample. Restoring
+permission resumes collection on the next tick. A 401 requires fresh discovery.
 
 The volume holds the history, so it must stay on one node — pin a hostname if
 the cluster has several managers.
@@ -41,7 +56,7 @@ database, its sidecars, and its parent directory before upgrading.
 | | Default | |
 | --- | --- | --- |
 | `PANEL_CORE_URL` | `http://panel:8080` | |
-| `PANEL_MODULE_NAME` | `metrics` | must match the `panel.module.name` label |
+| `PANEL_MODULE_NAME` | `metrics` | must match the `panel.module` label |
 | `DB_PATH` | `/data/metrics.db` | |
 | `SAMPLE_INTERVAL` | `30s` | one `/internal/stats` call costs ~1s |
 | `RETENTION` | `168h` | older rows are deleted on every write |
@@ -50,14 +65,14 @@ database, its sidecars, and its parent directory before upgrading.
 ## Token
 
 The core sends the token with every `/manifest` fetch. The module checks a new
-token with the core before using it. This also refreshes the token when the
+token and module ID via `GET /internal/self` before using it. This also refreshes the token when the
 core restarts with a new `PANEL_MODULE_SECRET`. Both history pages require the
 verified module name and token sent by the panel. Set `PANEL_CORE_URL` to the
 direct address of the core. Requests with credentials never follow redirects.
 
 ## What it keeps
 
-The module accepts stats responses up to 16 MiB. A larger response is logged
+The module reads `items` from `GET /internal/stats`. Failed node rows are skipped while healthy replicas are recorded. History stays keyed by service name, so service tabs and standalone pages share the same data across upgrades. The module accepts stats responses up to 16 MiB. A larger response is logged
 and the sample is skipped.
 
 One row per service per tick: CPU, memory and cumulative traffic/I/O summed

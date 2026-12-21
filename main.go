@@ -62,18 +62,18 @@ func dur(v string, def time.Duration) time.Duration {
 	return d
 }
 
-// Contract 3 of the panel (docs/modules.md there): the menu entry, and a tab on
+// Contract 4 of the panel (docs/modules.md there): the menu entry, and a tab on
 // every service's page, both pages of blocks the panel draws. Viewers may see
 // the numbers: the panel's own Resources page shows them to a viewer too.
 const manifest = `{
-  "contract": 3,
+  "contract": 4,
   "name": "metrics",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "contributions": [
     {"slot": "nav", "title": "Metrics", "path": "/", "role": "viewer"},
     {"slot": "service.tab", "title": "Metrics", "path": "/service", "role": "viewer"}
   ],
-  "permissions": ["stats:read"]
+  "permissions": {"required": ["stats:read"]}
 }`
 
 type stat struct {
@@ -292,7 +292,7 @@ func coreRequest(req *http.Request, pair [2]string, timeout time.Duration) (*htt
 }
 
 func verifiedCredentials(candidate [2]string) bool {
-	req, err := http.NewRequest(http.MethodGet, core+"/internal/stats?service=__verify__", nil)
+	req, err := http.NewRequest(http.MethodGet, core+"/internal/self", nil)
 	if err != nil {
 		return false
 	}
@@ -302,7 +302,11 @@ func verifiedCredentials(candidate [2]string) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	var self struct {
+		ID       string
+		Contract int
+	}
+	return resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&self) == nil && self.ID == candidate[0] && self.Contract == 4
 }
 
 func sampler(ctx context.Context, db *sql.DB, history *serviceHistory) {
@@ -369,10 +373,11 @@ func fetchStats(ctx context.Context) (samples, string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// A 403 only suspends sampling until stats:read is granted again.
+		if resp.StatusCode == http.StatusUnauthorized {
 			creds.CompareAndSwap(c, nil)
 		}
-		return nil, "", fmt.Errorf("stats: HTTP %d", resp.StatusCode)
+		return nil, "", coreError("stats", resp)
 	}
 	stats, err := readStats(resp.Body)
 	var hint string
@@ -382,31 +387,38 @@ func fetchStats(ctx context.Context) (samples, string, error) {
 	return stats, hint, err
 }
 
+// Log only the stable code. Messages and field details may contain private data.
+func coreError(operation string, resp *http.Response) error {
+	var body struct{ Error struct{ Code string } }
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body) == nil && body.Error.Code != "" {
+		return fmt.Errorf("%s: HTTP %d (%q)", operation, resp.StatusCode, body.Error.Code)
+	}
+	return fmt.Errorf("%s: HTTP %d", operation, resp.StatusCode)
+}
+
 func readStats(body io.Reader) (samples, error) {
 	reader := &io.LimitedReader{R: body, N: maxStatsResponse + 1}
 	dec := json.NewDecoder(reader)
-	first, err := dec.Token()
-	if err != nil {
-		return nil, err
+	// Stream the items directly into the per-service totals.
+	for _, want := range []any{json.Delim('{'), "items", json.Delim('[')} {
+		if got, err := dec.Token(); err != nil || got != want {
+			return nil, fmt.Errorf("expected a stats object with an items array")
+		}
 	}
 	out := make(samples)
-	switch first {
-	case json.Delim('['):
-		for dec.More() {
-			var s stat
-			if err := dec.Decode(&s); err != nil {
-				return nil, err
-			}
-			out.add(s)
-		}
-		if _, err := dec.Token(); err != nil {
+	for dec.More() {
+		var row stat
+		if err := dec.Decode(&row); err != nil {
 			return nil, err
 		}
-	case nil: // An empty cluster can return null.
-	default:
-		return nil, fmt.Errorf("expected a stats array")
+		out.add(row)
 	}
-	_, err = dec.Token()
+	for _, want := range []json.Delim{']', '}'} {
+		if got, err := dec.Token(); err != nil || got != want {
+			return nil, fmt.Errorf("invalid stats envelope")
+		}
+	}
+	_, err := dec.Token()
 	if reader.N == 0 {
 		return nil, fmt.Errorf("stats response exceeds %d bytes", maxStatsResponse)
 	}
@@ -631,9 +643,9 @@ func changed(ctx context.Context, page string) error {
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("notify: HTTP %d", resp.StatusCode)
+		return coreError("notify", resp)
 	}
 	return nil
 }
@@ -666,7 +678,7 @@ func overviewDoc(rows []row, warn string) document {
 	if warn != "" {
 		blocks = append(blocks, block{"type": "banner", "tone": "warning", "text": warn})
 	}
-	return document{UI: 1, Blocks: append(blocks,
+	return document{UI: 2, Blocks: append(blocks,
 		block{"type": "stat", "label": "Services", "value": len(rows)},
 		block{"type": "stat", "label": "CPU", "value": cpu, "unit": "percent"},
 		block{"type": "stat", "label": "Memory", "value": mem, "unit": "bytes"},
@@ -695,13 +707,11 @@ func overviewPage(w http.ResponseWriter, db *sql.DB, r *http.Request) {
 	write(w, overviewDoc(rows, warn))
 }
 
-// serviceOf is the service a request asks about, and whether the page is a tab
-// on that service: the panel passes ?service= to a tab, our own links use ?name=.
+// The stats API and existing SQLite rows identify a service by name.
+// Only service tabs carry an ID. The stack is display context.
 func serviceOf(r *http.Request) (name string, tab bool) {
-	if name = r.URL.Query().Get("service"); name != "" {
-		return name, true
-	}
-	return r.URL.Query().Get("name"), false
+	query := r.URL.Query()
+	return query.Get("name"), query.Get("id") != ""
 }
 
 // serviceDoc is one service's history: a range to pick, and a chart per number.
@@ -735,13 +745,13 @@ func serviceDoc(ctx context.Context, db *sql.DB, name string, tab bool, rangeLab
 		blocks = append(blocks, block{"type": "link", "text": "All services", "href": block{"path": "/"}}, block{"type": "heading", "level": 1, "text": name})
 	}
 	blocks = append(blocks, block{"type": "choice", "param": "range", "value": label, "options": options})
-	return document{UI: 1, Blocks: append(blocks, charts...)}, nil
+	return document{UI: 2, Blocks: append(blocks, charts...)}, nil
 }
 
 func (h *serviceHistory) servicePage(w http.ResponseWriter, db *sql.DB, r *http.Request) {
 	name, tab := serviceOf(r)
 	if name == "" {
-		write(w, document{UI: 1, Blocks: []block{{"type": "banner", "tone": "warning", "text": "Open a service from the list to see its history."}}})
+		write(w, document{UI: 2, Blocks: []block{{"type": "banner", "tone": "warning", "text": "Open a service from the list to see its history."}}})
 		return
 	}
 	label, _ := rangeOf(r.URL.Query().Get("range"))

@@ -10,14 +10,11 @@ import (
 
 func TestDiscoveryCredentialsRequireCoreAcceptance(t *testing.T) {
 	coreServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/internal/stats" {
+		if r.Method != http.MethodGet || r.URL.Path != "/internal/self" {
 			t.Errorf("unexpected validation request: %s %s", r.Method, r.URL.Path)
 		}
-		if got := r.URL.Query().Get("service"); got != "__verify__" {
-			t.Errorf("verification service filter = %q", got)
-		}
 		if r.Header.Get("X-Panel-Module") == "metrics" && r.Header.Get("X-Panel-Token") == "current" {
-			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"id":"metrics","contract":4}`))
 			return
 		}
 		w.WriteHeader(http.StatusUnauthorized)
@@ -79,7 +76,7 @@ func TestPagesRequireVerifiedCredentials(t *testing.T) {
 	get("/manifest", "", "", http.StatusOK)
 	get("/", moduleName, "current", http.StatusUnauthorized)
 	creds.Store(&[2]string{moduleName, "current"})
-	for _, path := range []string{"/", "/service?service=api"} {
+	for _, path := range []string{"/", "/service?name=api&id=abc&stack=shop"} {
 		get(path, "", "", http.StatusUnauthorized)
 		get(path, moduleName, "invalid", http.StatusUnauthorized)
 		get(path, "other", "current", http.StatusUnauthorized)
@@ -89,7 +86,7 @@ func TestPagesRequireVerifiedCredentials(t *testing.T) {
 	finish := make(chan struct{})
 	coreServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		<-finish
-		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":"metrics","contract":4}`))
 	}))
 	defer coreServer.Close()
 	oldCore := core
